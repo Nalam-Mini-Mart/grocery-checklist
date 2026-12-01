@@ -13,6 +13,12 @@ import {
   where,
   getDocs
 } from "https://www.gstatic.com/firebasejs/13.1.0/firebase-firestore.js";
+import {
+  resolveBaseRate,
+  calculateTripPricing,
+  didBaseRateChange,
+  roundCurrency
+} from "./pricing.js";
 
 const CATEGORIES_COL = "categories";
 const ITEMS_COL = "items";
@@ -114,17 +120,74 @@ export async function updateCategoriesOrder(orderedCategories) {
 }
 
 /**
- * Add a new Item
+ * Build normalized base + calculated trip fields for saving an item.
+ */
+function buildItemPricingPayload(data) {
+  const baseQuantity = Number(data.baseQuantity) > 0 ? Number(data.baseQuantity) : 1;
+  const baseUnit = data.baseUnit || data.unit || "Nos";
+  const baseNewPrice = roundCurrency(data.baseNewPrice ?? data.newPrice ?? 0);
+  const baseOldPrice = roundCurrency(data.baseOldPrice ?? data.oldPrice ?? 0);
+
+  const quantity = Number(data.quantity) > 0 ? Number(data.quantity) : baseQuantity;
+  const unit = data.unit || baseUnit;
+  const manualPriceOverride = Boolean(data.manualPriceOverride);
+
+  const syntheticItem = {
+    baseQuantity,
+    baseUnit,
+    baseNewPrice,
+    baseOldPrice,
+    quantity,
+    unit,
+    manualPriceOverride,
+    newPrice: manualPriceOverride ? roundCurrency(data.manualNewPrice ?? data.newPrice ?? 0) : 0,
+    oldPrice: manualPriceOverride ? roundCurrency(data.manualOldPrice ?? data.oldPrice ?? 0) : 0
+  };
+
+  const pricing = calculateTripPricing(syntheticItem);
+
+  let storedNewPrice = 0;
+  let storedOldPrice = 0;
+  let storedManualFlag = false;
+
+  if (pricing.status === "auto") {
+    storedNewPrice = pricing.newPrice;
+    storedOldPrice = pricing.oldPrice;
+    storedManualFlag = false;
+  } else if (pricing.status === "manual") {
+    storedNewPrice = pricing.newPrice;
+    storedOldPrice = pricing.oldPrice;
+    storedManualFlag = true;
+  } else {
+    storedNewPrice = 0;
+    storedOldPrice = 0;
+    storedManualFlag = false;
+  }
+
+  return {
+    baseQuantity,
+    baseUnit,
+    baseNewPrice,
+    baseOldPrice,
+    quantity,
+    unit,
+    oldPrice: storedOldPrice,
+    newPrice: storedNewPrice,
+    manualPriceOverride: storedManualFlag
+  };
+}
+
+/**
+ * Add a new Item with Fixed Base Rate + calculated trip price
  */
 export async function addItem(data) {
   const nowIso = new Date().toISOString();
+  const pricingFields = buildItemPricingPayload(data);
+
   const newItem = {
     name: data.name.trim(),
     categoryId: data.categoryId,
-    unit: data.unit || "Nos",
-    quantity: Number(data.quantity) || 1,
-    oldPrice: Number(data.oldPrice) || 0,
-    newPrice: Number(data.newPrice) || 0,
+    ...pricingFields,
     priceTimestamp: nowIso,
     selected: Boolean(data.selected),
     order: Number(data.order) || Date.now(),
@@ -136,27 +199,73 @@ export async function addItem(data) {
 }
 
 /**
- * Update Item (auto-updates priceTimestamp if newPrice changes)
+ * Update Item from Edit Modal (auto-updates priceTimestamp ONLY when Fixed Base Rate or manual price changes)
  */
 export async function updateItem(id, data, currentItem = null) {
   const itemRef = doc(db, ITEMS_COL, id);
+  const pricingFields = buildItemPricingPayload(data);
+
   const updates = {
     name: data.name.trim(),
     categoryId: data.categoryId,
-    unit: data.unit,
-    quantity: Number(data.quantity) || 1,
-    oldPrice: Number(data.oldPrice) || 0,
-    newPrice: Number(data.newPrice) || 0
+    ...pricingFields
   };
 
   if ("selected" in data) {
     updates.selected = Boolean(data.selected);
   }
 
-  // Check if new price changed compared to current data
-  if (currentItem && Number(currentItem.newPrice) !== Number(data.newPrice)) {
+  const nextBase = {
+    baseQuantity: pricingFields.baseQuantity,
+    baseUnit: pricingFields.baseUnit,
+    baseNewPrice: pricingFields.baseNewPrice,
+    baseOldPrice: pricingFields.baseOldPrice
+  };
+
+  if (
+    didBaseRateChange(currentItem, nextBase, {
+      manualPriceOverride: pricingFields.manualPriceOverride,
+      manualNewPrice: pricingFields.newPrice
+    })
+  ) {
     updates.priceTimestamp = new Date().toISOString();
   }
+
+  await updateDoc(itemRef, updates);
+}
+
+/**
+ * Update only the shopping trip buying quantity and unit from inline table controls.
+ * Preserves existing/inferred Fixed Base Rate without altering priceTimestamp.
+ */
+export async function updateItemTripQuantity(id, quantity, unit, currentItem) {
+  const itemRef = doc(db, ITEMS_COL, id);
+  const base = resolveBaseRate(currentItem);
+  const validQty = Number(quantity) > 0 ? Number(quantity) : 1;
+  const targetUnit = unit || currentItem?.unit || base.baseUnit;
+
+  const pricing = calculateTripPricing({
+    ...currentItem,
+    baseQuantity: base.baseQuantity,
+    baseUnit: base.baseUnit,
+    baseNewPrice: base.baseNewPrice,
+    baseOldPrice: base.baseOldPrice,
+    quantity: validQty,
+    unit: targetUnit,
+    manualPriceOverride: false
+  });
+
+  const updates = {
+    baseQuantity: base.baseQuantity,
+    baseUnit: base.baseUnit,
+    baseNewPrice: base.baseNewPrice,
+    baseOldPrice: base.baseOldPrice,
+    quantity: validQty,
+    unit: targetUnit,
+    manualPriceOverride: false,
+    newPrice: pricing.status === "auto" ? pricing.newPrice : 0,
+    oldPrice: pricing.status === "auto" ? pricing.oldPrice : 0
+  };
 
   await updateDoc(itemRef, updates);
 }

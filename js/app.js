@@ -7,11 +7,22 @@ import {
   updateCategoriesOrder,
   addItem,
   updateItem,
+  updateItemTripQuantity,
   deleteItem,
   setItemSelected,
   updateItemsOrder,
   bulkSetSelection
 } from "./db.js";
+
+import {
+  UNIT_OPTIONS,
+  normalizeUnitName,
+  resolveBaseRate,
+  calculateTripPricing,
+  formatBaseRateLabel,
+  formatQuantityNumber,
+  roundCurrency
+} from "./pricing.js";
 
 import { renderAndPrintChecklist } from "./print-engine.js";
 
@@ -24,12 +35,26 @@ let isPriceBlurred = false;
 let undoTimer = null;
 let lastClearedItems = [];
 
+// Inline editing drafts & debounce timers (keeps cursor stable & avoids Firestore spam)
+const pendingInlineDrafts = new Map(); // itemId -> { quantity, unit }
+const inlineSaveTimers = new Map();    // itemId -> timeoutId
+let pendingRenderAfterInlineBlur = false;
+
 // Drag and Drop State
 let draggedCategoryIndex = null;
 let draggedItemInfo = null; // { categoryId, itemIndex }
 
 // Pending Deletion Action for Confirmation Modal
 let pendingConfirmAction = null;
+
+// Add / Edit Item Modal Interactive State
+const itemModalState = {
+  isEditing: false,
+  savedBaseNewPrice: 0,
+  originalBaseOldPrice: 0,
+  tripSyncedWithBase: true,
+  userTouchedOldBasePrice: false
+};
 
 // Initialize App
 document.addEventListener("DOMContentLoaded", () => {
@@ -89,6 +114,11 @@ function initDataSubscriptions() {
   subscribeToCategories(
     (newCategories) => {
       categories = newCategories;
+      if (document.activeElement?.dataset?.action === "inline-qty") {
+        pendingRenderAfterInlineBlur = true;
+        updateCounters();
+        return;
+      }
       renderApp();
     },
     (err) => console.error("Error subscribing to categories:", err)
@@ -97,6 +127,11 @@ function initDataSubscriptions() {
   subscribeToItems(
     (newItems) => {
       items = newItems;
+      if (document.activeElement?.dataset?.action === "inline-qty") {
+        pendingRenderAfterInlineBlur = true;
+        updateCounters();
+        return;
+      }
       renderApp();
     },
     (err) => console.error("Error subscribing to items:", err)
@@ -115,8 +150,10 @@ function initEventListeners() {
   document.getElementById("btn-add-item").addEventListener("click", () => openItemModal());
 
   // Print Checklist Button
-  document.getElementById("btn-print-checklist").addEventListener("click", () => {
-    renderAndPrintChecklist(categories, items);
+  document.getElementById("btn-print-checklist").addEventListener("click", async () => {
+    await flushPendingInlineSaves();
+    const effectiveItems = items.map(getEffectiveItemState);
+    renderAndPrintChecklist(categories, effectiveItems, categorySortModes);
   });
 
   // Search Bar
@@ -147,10 +184,11 @@ function initEventListeners() {
   document.getElementById("btn-close-category-modal").addEventListener("click", closeCategoryModal);
   document.getElementById("btn-cancel-category").addEventListener("click", closeCategoryModal);
 
-  // Item Form Submit
+  // Item Form Submit & Interactive Modal Inputs
   document.getElementById("item-form").addEventListener("submit", handleItemFormSubmit);
   document.getElementById("btn-close-item-modal").addEventListener("click", closeItemModal);
   document.getElementById("btn-cancel-item").addEventListener("click", closeItemModal);
+  initItemModalInteractiveListeners();
 
   // Confirmation Modal
   document.getElementById("btn-confirm-action").addEventListener("click", () => {
@@ -172,14 +210,215 @@ function initEventListeners() {
   });
 }
 
+function initItemModalInteractiveListeners() {
+  const baseQtyEl = document.getElementById("item-base-quantity");
+  const baseUnitEl = document.getElementById("item-base-unit");
+  const baseNewPriceEl = document.getElementById("item-base-new-price");
+  const baseOldPriceEl = document.getElementById("item-base-old-price");
+  const rollCheckbox = document.getElementById("item-roll-old-price");
+
+  const buyQtyEl = document.getElementById("item-quantity");
+  const buyUnitEl = document.getElementById("item-unit");
+  const syncBtn = document.getElementById("btn-sync-trip-to-base");
+
+  const manualOverrideCheckbox = document.getElementById("item-manual-override");
+  const manualNewPriceEl = document.getElementById("item-manual-new-price");
+  const manualOldPriceEl = document.getElementById("item-manual-old-price");
+
+  const onBaseChange = () => {
+    if (itemModalState.tripSyncedWithBase) {
+      buyQtyEl.value = baseQtyEl.value;
+      buyUnitEl.value = baseUnitEl.value;
+    }
+    updateModalPreview();
+  };
+
+  baseQtyEl.addEventListener("input", onBaseChange);
+  baseUnitEl.addEventListener("change", onBaseChange);
+
+  baseNewPriceEl.addEventListener("input", () => {
+    if (itemModalState.isEditing && itemModalState.savedBaseNewPrice > 0) {
+      const enteredPrice = roundCurrency(baseNewPriceEl.value || 0);
+      const changed = enteredPrice !== itemModalState.savedBaseNewPrice;
+      const rollWrapper = document.getElementById("roll-old-price-wrapper");
+      const rollLabel = document.getElementById("roll-old-price-label");
+
+      if (changed) {
+        rollWrapper.style.display = "flex";
+        rollLabel.textContent = `Move previous rate (₹${itemModalState.savedBaseNewPrice.toFixed(2)}) to Old Base Price`;
+        if (!itemModalState.userTouchedOldBasePrice) {
+          rollCheckbox.checked = true;
+          baseOldPriceEl.value = itemModalState.savedBaseNewPrice.toFixed(2);
+        }
+      } else {
+        rollWrapper.style.display = "none";
+        rollCheckbox.checked = false;
+        if (!itemModalState.userTouchedOldBasePrice) {
+          baseOldPriceEl.value = itemModalState.originalBaseOldPrice > 0
+            ? itemModalState.originalBaseOldPrice
+            : "";
+        }
+      }
+    }
+    updateModalPreview();
+  });
+
+  baseOldPriceEl.addEventListener("input", () => {
+    itemModalState.userTouchedOldBasePrice = true;
+    if (rollCheckbox.checked) {
+      rollCheckbox.checked = false;
+    }
+    updateModalPreview();
+  });
+
+  rollCheckbox.addEventListener("change", () => {
+    if (rollCheckbox.checked) {
+      baseOldPriceEl.value = itemModalState.savedBaseNewPrice.toFixed(2);
+      itemModalState.userTouchedOldBasePrice = false;
+    } else {
+      baseOldPriceEl.value = itemModalState.originalBaseOldPrice > 0
+        ? itemModalState.originalBaseOldPrice
+        : "";
+    }
+    updateModalPreview();
+  });
+
+  const onTripManualEdit = () => {
+    itemModalState.tripSyncedWithBase = false;
+    updateModalPreview();
+  };
+
+  buyQtyEl.addEventListener("input", onTripManualEdit);
+  buyUnitEl.addEventListener("change", onTripManualEdit);
+
+  syncBtn.addEventListener("click", () => {
+    itemModalState.tripSyncedWithBase = true;
+    buyQtyEl.value = baseQtyEl.value || "1";
+    buyUnitEl.value = baseUnitEl.value;
+    manualOverrideCheckbox.checked = false;
+    updateModalPreview();
+  });
+
+  manualOverrideCheckbox.addEventListener("change", updateModalPreview);
+  manualNewPriceEl.addEventListener("input", updateModalPreview);
+  manualOldPriceEl.addEventListener("input", updateModalPreview);
+}
+
 /* -----------------------------------------------------------
-   Core UI Rendering
+   Effective State Helpers (Merges Pending Inline Drafts)
 ----------------------------------------------------------- */
+function getEffectiveItemState(item) {
+  const draft = pendingInlineDrafts.get(item.id);
+  if (!draft) return item;
+  return {
+    ...item,
+    quantity: draft.quantity,
+    unit: draft.unit,
+    manualPriceOverride: false
+  };
+}
+
+function buildUnitOptionsHtml(selectedUnit) {
+  const rawUnit = String(selectedUnit || "Nos").trim();
+  const normalized = normalizeUnitName(rawUnit);
+  const matchedStandard = UNIT_OPTIONS.includes(rawUnit)
+    ? rawUnit
+    : (UNIT_OPTIONS.includes(normalized) ? normalized : null);
+
+  let optionsHtml = "";
+  if (!matchedStandard && rawUnit) {
+    optionsHtml += `<option value="${escapeHtml(rawUnit)}" selected>${escapeHtml(rawUnit)}</option>`;
+  }
+
+  optionsHtml += UNIT_OPTIONS.map((unit) => {
+    const isSelected = matchedStandard === unit ? "selected" : "";
+    return `<option value="${unit}" ${isSelected}>${unit}</option>`;
+  }).join("");
+
+  return optionsHtml;
+}
+
+function buildPriceCellHtml(item, pricing) {
+  if (pricing.status === "incompatible") {
+    return `
+      <div class="unit-mismatch-box">
+        <span class="unit-mismatch-badge" title="Base unit (${escapeHtml(pricing.base.baseUnit)}) cannot auto-convert to ${escapeHtml(pricing.buyingUnit)}">
+          ⚠️ Unit mismatch
+        </span>
+        <button type="button" class="btn-link-sm" data-action="edit-item" data-item-id="${item.id}">Fix rate</button>
+      </div>
+    `;
+  }
+
+  const oldPriceDisplay = pricing.oldPrice && pricing.oldPrice > 0
+    ? `₹${Number(pricing.oldPrice).toFixed(2)}`
+    : "-";
+  const newPriceDisplay =
+    pricing.newPrice !== null && (pricing.newPrice > 0 || pricing.base.baseNewPrice > 0)
+      ? `₹${Number(pricing.newPrice).toFixed(2)}`
+      : "-";
+
+  const modeBadge = pricing.status === "manual"
+    ? `<span class="manual-price-badge" title="Manual price override for incompatible unit">Manual</span>`
+    : "";
+
+  return `
+    <div class="price-container">
+      <span class="old-price" title="Previous price">${oldPriceDisplay}</span>
+      <span style="color: var(--text-subtle);">→</span>
+      <span class="new-price" title="Calculated trip price">${newPriceDisplay}</span>
+      ${modeBadge}
+    </div>
+  `;
+}
+
+/* -----------------------------------------------------------
+   Core UI Rendering (Preserves Inline Input Focus & Caret)
+----------------------------------------------------------- */
+function captureInlineFocusState() {
+  const active = document.activeElement;
+  if (!active || !active.dataset) return null;
+
+  if (active.dataset.action === "inline-qty" || active.dataset.action === "inline-unit") {
+    return {
+      action: active.dataset.action,
+      itemId: active.dataset.itemId,
+      value: active.value,
+      selectionStart: typeof active.selectionStart === "number" ? active.selectionStart : null,
+      selectionEnd: typeof active.selectionEnd === "number" ? active.selectionEnd : null
+    };
+  }
+  return null;
+}
+
+function restoreInlineFocusState(focusState) {
+  if (!focusState) return;
+  const selector = `[data-action="${focusState.action}"][data-item-id="${focusState.itemId}"]`;
+  const target = document.querySelector(selector);
+  if (!target) return;
+
+  target.focus({ preventScroll: true });
+  if (focusState.action === "inline-qty") {
+    if (pendingInlineDrafts.has(focusState.itemId)) {
+      target.value = focusState.value;
+    }
+    if (focusState.selectionStart !== null && focusState.selectionEnd !== null) {
+      try {
+        target.setSelectionRange(focusState.selectionStart, focusState.selectionEnd);
+      } catch {
+        // Number inputs may disallow selectionRange on some browsers
+      }
+    }
+  }
+}
+
 function renderApp() {
   const container = document.getElementById("categories-container");
   const emptyState = document.getElementById("empty-state");
 
   if (!container) return;
+
+  const focusSnapshot = captureInlineFocusState();
 
   if (categories.length === 0) {
     container.innerHTML = "";
@@ -246,10 +485,10 @@ function renderApp() {
               <tr>
                 <th style="width: 32px;"></th>
                 <th style="width: 44px; text-align: center;">Pick</th>
-                <th>Item Name</th>
-                <th style="width: 130px;">Quantity</th>
-                <th style="width: 160px;">Price (Old / New)</th>
-                <th style="width: 140px;">Price Updated</th>
+                <th>Item &amp; Base Rate</th>
+                <th style="width: 175px;">Buy Qty / Unit</th>
+                <th style="width: 175px;">Trip Price (Old / New)</th>
+                <th style="width: 130px;">Price Updated</th>
                 <th style="width: 80px; text-align: right;">Actions</th>
               </tr>
             </thead>
@@ -265,16 +504,26 @@ function renderApp() {
         </tr>
       `;
     } else {
-      catItems.forEach((item, itemIdx) => {
-        const isSelected = Boolean(item.selected);
-        const formattedDate = formatTimestamp(item.priceTimestamp);
-        const oldPriceDisplay = item.oldPrice ? `₹${Number(item.oldPrice).toFixed(2)}` : '-';
-        const newPriceDisplay = item.newPrice ? `₹${Number(item.newPrice).toFixed(2)}` : '-';
+      catItems.forEach((rawItem, itemIdx) => {
+        const effectiveItem = getEffectiveItemState(rawItem);
+        const pricing = calculateTripPricing(effectiveItem);
+        const isSelected = Boolean(effectiveItem.selected);
+        const formattedDate = formatTimestamp(effectiveItem.priceTimestamp);
+
+        const baseRateText = formatBaseRateLabel(pricing.base);
+        const basePrefix = pricing.base.isLegacyInferred ? "Saved rate:" : "Base:";
+        const legacyTag = pricing.base.isLegacyInferred
+          ? `<span class="legacy-rate-tag" title="Inferred from existing item data — click Edit to verify base rate">Legacy</span>`
+          : "";
+
+        const displayQty = formatQuantityNumber(effectiveItem.quantity ?? 1);
+        const displayUnit = effectiveItem.unit || pricing.base.baseUnit;
+        const mismatchRowClass = pricing.status === "incompatible" ? "row-unit-mismatch" : "";
 
         html += `
           <tr 
-            class="${isSelected ? 'row-selected' : ''}" 
-            data-item-id="${item.id}"
+            class="${isSelected ? 'row-selected' : ''} ${mismatchRowClass}" 
+            data-item-id="${rawItem.id}"
             data-item-index="${itemIdx}"
             data-cat-id="${cat.id}"
             draggable="true"
@@ -287,31 +536,50 @@ function renderApp() {
                 type="checkbox" 
                 class="custom-checkbox" 
                 data-action="toggle-select" 
-                data-item-id="${item.id}" 
+                data-item-id="${rawItem.id}" 
                 ${isSelected ? 'checked' : ''}
               >
             </td>
             <td class="item-name-cell">
-              <span>${escapeHtml(item.name)}</span>
-            </td>
-            <td>
-              <span class="quantity-badge">${item.quantity} ${escapeHtml(item.unit || '')}</span>
-            </td>
-            <td>
-              <div class="price-container">
-                <span class="old-price" title="Previous price">${oldPriceDisplay}</span>
-                <span style="color: var(--text-subtle);">→</span>
-                <span class="new-price" title="Current price">${newPriceDisplay}</span>
+              <div class="item-name-main">${escapeHtml(rawItem.name)}</div>
+              <div class="item-base-rate ${pricing.base.isLegacyInferred ? 'is-legacy' : ''}">
+                <span>${basePrefix} ${escapeHtml(baseRateText)}</span>
+                ${legacyTag}
               </div>
             </td>
+            <td class="qty-inline-cell">
+              <div class="inline-qty-group">
+                <input 
+                  type="number" 
+                  class="inline-qty-input" 
+                  data-action="inline-qty" 
+                  data-item-id="${rawItem.id}" 
+                  min="0.01" 
+                  step="any" 
+                  value="${escapeHtml(displayQty)}"
+                  aria-label="Buying quantity for ${escapeHtml(rawItem.name)}"
+                >
+                <select 
+                  class="inline-unit-select" 
+                  data-action="inline-unit" 
+                  data-item-id="${rawItem.id}"
+                  aria-label="Buying unit for ${escapeHtml(rawItem.name)}"
+                >
+                  ${buildUnitOptionsHtml(displayUnit)}
+                </select>
+              </div>
+            </td>
+            <td class="price-cell" data-price-cell-for="${rawItem.id}">
+              ${buildPriceCellHtml(rawItem, pricing)}
+            </td>
             <td>
-              <span class="timestamp-badge" title="Auto-recorded when price changed">
+              <span class="timestamp-badge" title="Auto-recorded when Fixed Base Rate changed">
                 🕒 ${formattedDate}
               </span>
             </td>
             <td class="row-actions-cell">
-              <button class="btn-icon-only" data-action="edit-item" data-item-id="${item.id}" title="Edit item">✏️</button>
-              <button class="btn-icon-only" data-action="delete-item" data-item-id="${item.id}" title="Delete item">🗑️</button>
+              <button class="btn-icon-only" data-action="edit-item" data-item-id="${rawItem.id}" title="Edit item &amp; base rate">✏️</button>
+              <button class="btn-icon-only" data-action="delete-item" data-item-id="${rawItem.id}" title="Delete item">🗑️</button>
             </td>
           </tr>
         `;
@@ -331,6 +599,7 @@ function renderApp() {
   // Bind dynamic handlers & drag/drop
   attachCategoryCardListeners();
   attachItemRowListeners();
+  restoreInlineFocusState(focusSnapshot);
   updateCounters();
 }
 
@@ -342,9 +611,10 @@ function getProcessedCategoryItems(categoryId) {
 
   // Apply search filter if active
   if (searchQuery) {
-    catItems = catItems.filter(item => 
+    catItems = catItems.filter(item =>
       item.name.toLowerCase().includes(searchQuery) ||
-      (item.unit && item.unit.toLowerCase().includes(searchQuery))
+      (item.unit && item.unit.toLowerCase().includes(searchQuery)) ||
+      (item.baseUnit && item.baseUnit.toLowerCase().includes(searchQuery))
     );
   }
 
@@ -368,16 +638,22 @@ function getProcessedCategoryItems(categoryId) {
 ----------------------------------------------------------- */
 function updateCounters() {
   const selectedItems = items.filter(item => Boolean(item.selected));
-  
+
   // Update Selection Counter
   const counterEl = document.getElementById("selected-counter");
   if (counterEl) {
     counterEl.textContent = `${selectedItems.length} ${selectedItems.length === 1 ? 'item' : 'items'} selected`;
   }
 
-  // Calculate Discreet Total Cost (sum of 'New Price' for selected items)
+  // Calculate Discreet Total Cost using live trip pricing
+  let mismatchCount = 0;
   const totalCost = selectedItems.reduce((acc, item) => {
-    return acc + (Number(item.newPrice) || 0);
+    const pricing = calculateTripPricing(getEffectiveItemState(item));
+    if (pricing.status === "incompatible") {
+      mismatchCount += 1;
+      return acc;
+    }
+    return acc + (Number(pricing.newPrice) || 0);
   }, 0);
 
   const totalEl = document.getElementById("total-amount");
@@ -387,6 +663,16 @@ function updateCounters() {
       totalEl.classList.add("blurred");
     } else {
       totalEl.classList.remove("blurred");
+    }
+  }
+
+  const mismatchEl = document.getElementById("total-mismatch-note");
+  if (mismatchEl) {
+    if (mismatchCount > 0) {
+      mismatchEl.textContent = `⚠️ ${mismatchCount} unpriced (unit mismatch)`;
+      mismatchEl.style.display = "block";
+    } else {
+      mismatchEl.style.display = "none";
     }
   }
 }
@@ -406,6 +692,84 @@ function togglePricePrivacy() {
 }
 
 /* -----------------------------------------------------------
+   Inline Quantity & Unit Handlers (Debounced + Drag-Safe)
+----------------------------------------------------------- */
+function refreshInlineRowPrice(itemId) {
+  const item = items.find(i => i.id === itemId);
+  if (!item) return;
+
+  const effectiveItem = getEffectiveItemState(item);
+  const pricing = calculateTripPricing(effectiveItem);
+
+  const priceCell = document.querySelector(`[data-price-cell-for="${itemId}"]`);
+  if (priceCell) {
+    priceCell.innerHTML = buildPriceCellHtml(item, pricing);
+    // Re-bind Fix rate edit button inside updated price cell
+    priceCell.querySelectorAll("[data-action='edit-item']").forEach(btn => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openItemModal(item);
+      });
+    });
+  }
+
+  const row = document.querySelector(`tr[data-item-id="${itemId}"]`);
+  if (row) {
+    row.classList.toggle("row-unit-mismatch", pricing.status === "incompatible");
+  }
+
+  updateCounters();
+}
+
+async function commitInlineTripUpdate(itemId) {
+  if (inlineSaveTimers.has(itemId)) {
+    clearTimeout(inlineSaveTimers.get(itemId));
+    inlineSaveTimers.delete(itemId);
+  }
+
+  const draft = pendingInlineDrafts.get(itemId);
+  if (!draft) return;
+
+  const item = items.find(i => i.id === itemId);
+  if (!item) {
+    pendingInlineDrafts.delete(itemId);
+    return;
+  }
+
+  const numericQty = parseFloat(draft.quantity);
+  if (!Number.isFinite(numericQty) || numericQty <= 0) {
+    return;
+  }
+
+  const targetUnit = draft.unit || item.unit || "Nos";
+
+  try {
+    await updateItemTripQuantity(itemId, numericQty, targetUnit, item);
+    pendingInlineDrafts.delete(itemId);
+  } catch (err) {
+    console.error("Error updating inline trip quantity:", err);
+    showToast("Failed to update quantity. Please check connection.");
+  }
+}
+
+function scheduleInlineSave(itemId, delayMs = 550) {
+  if (inlineSaveTimers.has(itemId)) {
+    clearTimeout(inlineSaveTimers.get(itemId));
+  }
+  const timerId = setTimeout(() => {
+    commitInlineTripUpdate(itemId);
+  }, delayMs);
+  inlineSaveTimers.set(itemId, timerId);
+}
+
+async function flushPendingInlineSaves() {
+  const pendingIds = Array.from(pendingInlineDrafts.keys());
+  for (const itemId of pendingIds) {
+    await commitInlineTripUpdate(itemId);
+  }
+}
+
+/* -----------------------------------------------------------
    Clear All & Undo Mechanism
 ----------------------------------------------------------- */
 async function handleClearAllSelection() {
@@ -418,18 +782,13 @@ async function handleClearAllSelection() {
   lastClearedItems = selected.map(i => i.id);
 
   try {
-    // Uncheck all selected items in database
     await bulkSetSelection(lastClearedItems, false);
 
-    // Trigger Temporary Undo Toast with 7-second countdown
-    let secondsLeft = 7;
-    const toastId = "undo-toast-" + Date.now();
-
+    const secondsLeft = 7;
     showUndoToast(
       `Cleared ${lastClearedItems.length} checked items.`,
       secondsLeft,
       async () => {
-        // Undo clicked
         if (lastClearedItems.length > 0) {
           await bulkSetSelection(lastClearedItems, true);
           lastClearedItems = [];
@@ -447,7 +806,7 @@ function showUndoToast(message, durationSeconds, onUndo) {
   const toastContainer = document.getElementById("toast-container");
   if (!toastContainer) return;
 
-  toastContainer.innerHTML = ""; // Clear existing toast
+  toastContainer.innerHTML = "";
 
   const toast = document.createElement("div");
   toast.className = "toast";
@@ -545,7 +904,7 @@ function attachCategoryCardListeners() {
       if (!cat) return;
 
       const catItems = items.filter(i => i.categoryId === catId);
-      const warningText = catItems.length > 0 
+      const warningText = catItems.length > 0
         ? `Are you sure you want to delete the category "${cat.name}" and ALL ${catItems.length} item(s) inside it? This action cannot be undone.`
         : `Are you sure you want to delete the category "${cat.name}"?`;
 
@@ -565,8 +924,7 @@ function attachCategoryCardListeners() {
   const categoryCards = document.querySelectorAll(".category-card");
   categoryCards.forEach((card) => {
     card.addEventListener("dragstart", (e) => {
-      // Only drag if started on category header or handle, not on item table
-      if (e.target.closest(".grocery-table")) return;
+      if (e.target.closest(".grocery-table") || e.target.closest("input, select, button")) return;
       draggedCategoryIndex = Number(card.dataset.catIndex);
       card.classList.add("dragging");
       e.dataTransfer.effectAllowed = "move";
@@ -591,12 +949,10 @@ function attachCategoryCardListeners() {
       const targetIndex = Number(card.dataset.catIndex);
 
       if (draggedCategoryIndex !== targetIndex && targetIndex !== undefined) {
-        // Reorder categories array
         const reordered = [...categories];
         const [movedCat] = reordered.splice(draggedCategoryIndex, 1);
         reordered.splice(targetIndex, 0, movedCat);
 
-        // Optimistic UI update
         categories = reordered;
         renderApp();
 
@@ -620,7 +976,7 @@ function attachCategoryCardListeners() {
 function attachItemRowListeners() {
   // Checkbox toggle
   document.querySelectorAll("[data-action='toggle-select']").forEach(chk => {
-    chk.addEventListener("change", async (e) => {
+    chk.addEventListener("change", async () => {
       const itemId = chk.dataset.itemId;
       const isChecked = chk.checked;
       try {
@@ -628,6 +984,95 @@ function attachItemRowListeners() {
       } catch (err) {
         console.error("Error updating selection:", err);
       }
+    });
+  });
+
+  // Inline Buying Quantity input
+  document.querySelectorAll("[data-action='inline-qty']").forEach(input => {
+    const itemId = input.dataset.itemId;
+
+    input.addEventListener("click", (e) => e.stopPropagation());
+
+    input.addEventListener("input", () => {
+      const item = items.find(i => i.id === itemId);
+      if (!item) return;
+
+      const unitSelect = document.querySelector(`[data-action='inline-unit'][data-item-id="${itemId}"]`);
+      const currentUnit = unitSelect ? unitSelect.value : item.unit;
+      const numericQty = parseFloat(input.value);
+
+      pendingInlineDrafts.set(itemId, {
+        quantity: Number.isFinite(numericQty) && numericQty > 0 ? numericQty : 0,
+        unit: currentUnit
+      });
+
+      refreshInlineRowPrice(itemId);
+      if (Number.isFinite(numericQty) && numericQty > 0) {
+        scheduleInlineSave(itemId, 550);
+      }
+    });
+
+    input.addEventListener("change", () => {
+      const numericQty = parseFloat(input.value);
+      const item = items.find(i => i.id === itemId);
+      if (!item) return;
+
+      if (!Number.isFinite(numericQty) || numericQty <= 0) {
+        pendingInlineDrafts.delete(itemId);
+        input.value = formatQuantityNumber(item.quantity ?? 1);
+        refreshInlineRowPrice(itemId);
+        return;
+      }
+
+      const unitSelect = document.querySelector(`[data-action='inline-unit'][data-item-id="${itemId}"]`);
+      pendingInlineDrafts.set(itemId, {
+        quantity: numericQty,
+        unit: unitSelect ? unitSelect.value : item.unit
+      });
+      commitInlineTripUpdate(itemId);
+    });
+
+    input.addEventListener("blur", async () => {
+      const numericQty = parseFloat(input.value);
+      const item = items.find(i => i.id === itemId);
+      if (!item) return;
+
+      if (!Number.isFinite(numericQty) || numericQty <= 0) {
+        pendingInlineDrafts.delete(itemId);
+        input.value = formatQuantityNumber(item.quantity ?? 1);
+        refreshInlineRowPrice(itemId);
+      } else if (pendingInlineDrafts.has(itemId)) {
+        await commitInlineTripUpdate(itemId);
+      }
+
+      if (pendingRenderAfterInlineBlur) {
+        pendingRenderAfterInlineBlur = false;
+        renderApp();
+      }
+    });
+  });
+
+  // Inline Buying Unit select
+  document.querySelectorAll("[data-action='inline-unit']").forEach(select => {
+    const itemId = select.dataset.itemId;
+
+    select.addEventListener("click", (e) => e.stopPropagation());
+
+    select.addEventListener("change", async () => {
+      const item = items.find(i => i.id === itemId);
+      if (!item) return;
+
+      const qtyInput = document.querySelector(`[data-action='inline-qty'][data-item-id="${itemId}"]`);
+      const numericQty = qtyInput ? parseFloat(qtyInput.value) : Number(item.quantity);
+      const validQty = Number.isFinite(numericQty) && numericQty > 0 ? numericQty : (Number(item.quantity) || 1);
+
+      pendingInlineDrafts.set(itemId, {
+        quantity: validQty,
+        unit: select.value
+      });
+
+      refreshInlineRowPrice(itemId);
+      await commitInlineTripUpdate(itemId);
     });
   });
 
@@ -664,10 +1109,32 @@ function attachItemRowListeners() {
     });
   });
 
-  // Item Drag and Drop reordering within category
+  // Item Drag and Drop reordering within category (isolated from inline inputs/selects)
   const itemRows = document.querySelectorAll(".grocery-table tbody tr[draggable='true']");
   itemRows.forEach((row) => {
+    const disableRowDragTemporarily = (e) => {
+      if (e.target.closest("input, select, button, label, .inline-qty-group")) {
+        row.setAttribute("draggable", "false");
+      }
+    };
+
+    const restoreRowDrag = () => {
+      if (row.getAttribute("draggable") !== "true") {
+        row.setAttribute("draggable", "true");
+      }
+    };
+
+    row.addEventListener("pointerdown", disableRowDragTemporarily);
+    row.addEventListener("mousedown", disableRowDragTemporarily);
+    row.addEventListener("pointerup", restoreRowDrag);
+    row.addEventListener("mouseup", restoreRowDrag);
+    row.addEventListener("mouseleave", restoreRowDrag);
+
     row.addEventListener("dragstart", (e) => {
+      if (e.target.closest("input, select, button, label, .inline-qty-group")) {
+        e.preventDefault();
+        return;
+      }
       e.stopPropagation();
       draggedItemInfo = {
         catId: row.dataset.catId,
@@ -681,7 +1148,6 @@ function attachItemRowListeners() {
 
     row.addEventListener("dragover", (e) => {
       if (!draggedItemInfo) return;
-      // Allow reordering within the same category
       if (draggedItemInfo.catId === row.dataset.catId) {
         e.preventDefault();
         e.stopPropagation();
@@ -709,7 +1175,6 @@ function attachItemRowListeners() {
         const [moved] = catItems.splice(draggedItemInfo.index, 1);
         catItems.splice(targetIndex, 0, moved);
 
-        // Reset sort mode to manual so the user's custom drag-and-drop order is rendered
         categorySortModes[targetCatId] = "manual";
         renderApp();
 
@@ -731,8 +1196,96 @@ function attachItemRowListeners() {
 }
 
 /* -----------------------------------------------------------
-   Modals: Item, Category, and Confirmation
+   Modals: Item (with Base Rate & Live Calc), Category, Confirm
 ----------------------------------------------------------- */
+
+function ensureSelectContainsUnit(selectEl, unitValue) {
+  const raw = String(unitValue || "Nos").trim();
+  const normalized = normalizeUnitName(raw);
+
+  // Remove any previously injected custom option
+  selectEl.querySelectorAll("option[data-custom-unit='true']").forEach(opt => opt.remove());
+
+  const existingMatch = Array.from(selectEl.options).find(
+    opt => opt.value === raw || opt.value === normalized
+  );
+  if (existingMatch) {
+    selectEl.value = existingMatch.value;
+  } else if (raw) {
+    const customOpt = document.createElement("option");
+    customOpt.value = raw;
+    customOpt.textContent = raw;
+    customOpt.dataset.customUnit = "true";
+    selectEl.prepend(customOpt);
+    selectEl.value = raw;
+  }
+}
+
+function updateModalPreview() {
+  const baseQty = parseFloat(document.getElementById("item-base-quantity").value) || 0;
+  const baseUnit = document.getElementById("item-base-unit").value;
+  const baseNewPrice = roundCurrency(document.getElementById("item-base-new-price").value || 0);
+  const baseOldPrice = roundCurrency(document.getElementById("item-base-old-price").value || 0);
+
+  const buyQty = parseFloat(document.getElementById("item-quantity").value) || 0;
+  const buyUnit = document.getElementById("item-unit").value;
+
+  const manualOverrideChecked = document.getElementById("item-manual-override").checked;
+  const manualNewPrice = roundCurrency(document.getElementById("item-manual-new-price").value || 0);
+  const manualOldPrice = roundCurrency(document.getElementById("item-manual-old-price").value || 0);
+
+  // Base Rate Summary Pill
+  const ratePill = document.getElementById("modal-base-rate-summary");
+  ratePill.textContent = formatBaseRateLabel({
+    baseQuantity: baseQty > 0 ? baseQty : 1,
+    baseUnit,
+    baseNewPrice
+  });
+
+  const pricing = calculateTripPricing({
+    baseQuantity: baseQty > 0 ? baseQty : 1,
+    baseUnit,
+    baseNewPrice,
+    baseOldPrice,
+    quantity: buyQty > 0 ? buyQty : 0,
+    unit: buyUnit,
+    manualPriceOverride: manualOverrideChecked,
+    newPrice: manualNewPrice,
+    oldPrice: manualOldPrice
+  });
+
+  const previewBox = document.getElementById("modal-calc-preview");
+  const previewValue = document.getElementById("modal-calc-value");
+  const previewSub = document.getElementById("modal-calc-sub");
+  const manualGroup = document.getElementById("manual-price-group");
+  const manualInputs = document.getElementById("manual-price-inputs");
+
+  if (pricing.status === "auto") {
+    previewBox.classList.remove("is-mismatch");
+    manualGroup.style.display = "none";
+    manualInputs.style.display = "none";
+
+    const oldSuffix = pricing.oldPrice > 0 ? ` (Old: ₹${pricing.oldPrice.toFixed(2)})` : "";
+    previewValue.textContent = `₹${pricing.newPrice.toFixed(2)}${oldSuffix}`;
+
+    const multFormatted = formatQuantityNumber(pricing.multiplier ?? 0);
+    previewSub.textContent = `${formatQuantityNumber(buyQty)} ${buyUnit} = ${multFormatted}× base rate (${formatBaseRateLabel(pricing.base)})`;
+  } else {
+    manualGroup.style.display = "block";
+    manualInputs.style.display = manualOverrideChecked ? "grid" : "none";
+
+    if (pricing.status === "manual") {
+      previewBox.classList.remove("is-mismatch");
+      const oldSuffix = pricing.oldPrice > 0 ? ` (Old: ₹${pricing.oldPrice.toFixed(2)})` : "";
+      previewValue.textContent = `₹${pricing.newPrice.toFixed(2)}${oldSuffix}`;
+      previewSub.textContent = `Manual trip price applied (${buyUnit} is not convertible from ${baseUnit})`;
+    } else {
+      previewBox.classList.add("is-mismatch");
+      previewValue.textContent = "Unit Mismatch";
+      previewSub.textContent = `'${buyUnit}' cannot convert from Base Unit '${baseUnit}'. Update Base Unit above or enter a manual price below.`;
+    }
+  }
+}
 
 // 1. Item Modal
 function openItemModal(itemToEdit = null, defaultCatId = null) {
@@ -741,7 +1294,6 @@ function openItemModal(itemToEdit = null, defaultCatId = null) {
   const title = document.getElementById("item-modal-title");
   const categorySelect = document.getElementById("item-category");
 
-  // Populate category options
   categorySelect.innerHTML = categories
     .map(c => `<option value="${c.id}">${escapeHtml(c.name)}</option>`)
     .join("");
@@ -753,24 +1305,63 @@ function openItemModal(itemToEdit = null, defaultCatId = null) {
   }
 
   form.reset();
+  document.getElementById("roll-old-price-wrapper").style.display = "none";
+  document.getElementById("item-roll-old-price").checked = false;
+  document.getElementById("item-manual-override").checked = false;
+
+  const baseUnitEl = document.getElementById("item-base-unit");
+  const buyUnitEl = document.getElementById("item-unit");
 
   if (itemToEdit) {
+    const effective = getEffectiveItemState(itemToEdit);
+    const base = resolveBaseRate(effective);
+
+    itemModalState.isEditing = true;
+    itemModalState.savedBaseNewPrice = base.baseNewPrice;
+    itemModalState.originalBaseOldPrice = base.baseOldPrice;
+    itemModalState.tripSyncedWithBase = false;
+    itemModalState.userTouchedOldBasePrice = false;
+
     title.textContent = "Edit Grocery Item";
     document.getElementById("item-id").value = itemToEdit.id;
     document.getElementById("item-name").value = itemToEdit.name || "";
     categorySelect.value = itemToEdit.categoryId;
-    document.getElementById("item-quantity").value = itemToEdit.quantity || 1;
-    document.getElementById("item-unit").value = itemToEdit.unit || "Nos";
-    document.getElementById("item-old-price").value = itemToEdit.oldPrice || "";
-    document.getElementById("item-new-price").value = itemToEdit.newPrice || "";
+
+    document.getElementById("item-base-quantity").value = formatQuantityNumber(base.baseQuantity);
+    ensureSelectContainsUnit(baseUnitEl, base.baseUnit);
+    document.getElementById("item-base-new-price").value = base.baseNewPrice > 0 ? base.baseNewPrice : "";
+    document.getElementById("item-base-old-price").value = base.baseOldPrice > 0 ? base.baseOldPrice : "";
+
+    document.getElementById("item-quantity").value = formatQuantityNumber(effective.quantity || base.baseQuantity);
+    ensureSelectContainsUnit(buyUnitEl, effective.unit || base.baseUnit);
+
+    if (itemToEdit.manualPriceOverride) {
+      document.getElementById("item-manual-override").checked = true;
+      document.getElementById("item-manual-new-price").value = itemToEdit.newPrice > 0 ? itemToEdit.newPrice : "";
+      document.getElementById("item-manual-old-price").value = itemToEdit.oldPrice > 0 ? itemToEdit.oldPrice : "";
+    }
   } else {
+    itemModalState.isEditing = false;
+    itemModalState.savedBaseNewPrice = 0;
+    itemModalState.originalBaseOldPrice = 0;
+    itemModalState.tripSyncedWithBase = true;
+    itemModalState.userTouchedOldBasePrice = false;
+
     title.textContent = "Add Grocery Item";
     document.getElementById("item-id").value = "";
     if (defaultCatId) {
       categorySelect.value = defaultCatId;
     }
+
+    document.getElementById("item-base-quantity").value = "1";
+    ensureSelectContainsUnit(baseUnitEl, "Nos");
+    document.getElementById("item-base-new-price").value = "";
+    document.getElementById("item-base-old-price").value = "";
+    document.getElementById("item-quantity").value = "1";
+    ensureSelectContainsUnit(buyUnitEl, "Nos");
   }
 
+  updateModalPreview();
   modal.classList.add("open");
   document.getElementById("item-name").focus();
 }
@@ -784,30 +1375,55 @@ async function handleItemFormSubmit(e) {
   const id = document.getElementById("item-id").value;
   const name = document.getElementById("item-name").value.trim();
   const categoryId = document.getElementById("item-category").value;
+
+  const baseQuantity = parseFloat(document.getElementById("item-base-quantity").value) || 1;
+  const baseUnit = document.getElementById("item-base-unit").value;
+  const baseNewPrice = parseFloat(document.getElementById("item-base-new-price").value) || 0;
+  let baseOldPrice = parseFloat(document.getElementById("item-base-old-price").value) || 0;
+
+  if (
+    itemModalState.isEditing &&
+    document.getElementById("item-roll-old-price").checked &&
+    itemModalState.savedBaseNewPrice > 0
+  ) {
+    baseOldPrice = itemModalState.savedBaseNewPrice;
+  }
+
   const quantity = parseFloat(document.getElementById("item-quantity").value) || 1;
   const unit = document.getElementById("item-unit").value;
-  const oldPrice = parseFloat(document.getElementById("item-old-price").value) || 0;
-  const newPrice = parseFloat(document.getElementById("item-new-price").value) || 0;
+
+  const manualOverrideChecked = document.getElementById("item-manual-override").checked;
+  const manualNewPrice = parseFloat(document.getElementById("item-manual-new-price").value) || 0;
+  const manualOldPrice = parseFloat(document.getElementById("item-manual-old-price").value) || 0;
 
   if (!name || !categoryId) return;
 
   const itemPayload = {
     name,
     categoryId,
+    baseQuantity,
+    baseUnit,
+    baseNewPrice,
+    baseOldPrice,
     quantity,
     unit,
-    oldPrice,
-    newPrice
+    manualPriceOverride: manualOverrideChecked,
+    manualNewPrice,
+    manualOldPrice
   };
 
   try {
     if (id) {
-      // Editing item
+      if (inlineSaveTimers.has(id)) {
+        clearTimeout(inlineSaveTimers.get(id));
+        inlineSaveTimers.delete(id);
+      }
+      pendingInlineDrafts.delete(id);
+
       const current = items.find(i => i.id === id);
       await updateItem(id, itemPayload, current);
       showToast(`Updated "${name}".`);
     } else {
-      // Adding new item
       itemPayload.selected = true; // Auto-select new items for shopping
       const existingInCat = items.filter(i => i.categoryId === categoryId);
       itemPayload.order = existingInCat.length;

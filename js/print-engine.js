@@ -1,10 +1,12 @@
+import { calculateTripPricing, formatQuantityNumber } from "./pricing.js";
+
 /**
  * Print Engine with Mathematical Auto-Scaling Algorithm
  * Guarantees that selected items fit on at most 1 physical A4 sheet (front + back = max 2 pages).
  * Never spills onto page 3.
  */
 
-export function renderAndPrintChecklist(categories, items) {
+export function renderAndPrintChecklist(categories, items, categorySortModes = {}) {
   // 1. Filter ONLY checked items
   const selectedItems = items.filter(item => Boolean(item.selected));
 
@@ -32,6 +34,18 @@ export function renderAndPrintChecklist(categories, items) {
   if (uncategorized.items.length > 0) {
     activeCategories.push(uncategorized);
   }
+
+  // Sort items inside each printed category to match UI ordering (A-Z or manual drag order)
+  activeCategories.forEach(cat => {
+    const mode = categorySortModes[cat.id] || "manual";
+    if (mode === "asc") {
+      cat.items.sort((a, b) => (a.name || "").localeCompare(b.name || "", undefined, { sensitivity: "base" }));
+    } else if (mode === "desc") {
+      cat.items.sort((a, b) => (b.name || "").localeCompare(a.name || "", undefined, { sensitivity: "base" }));
+    } else {
+      cat.items.sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0));
+    }
+  });
 
   // 3. Mathematical Density Calculation
   // Total Items (N) + Category headers weighted as 1.5 item rows
@@ -165,7 +179,14 @@ export function renderAndPrintChecklist(categories, items) {
     `;
 
     cat.items.forEach(item => {
-      const priceText = item.newPrice ? Number(item.newPrice).toFixed(2) : '-';
+      const pricing = calculateTripPricing(item);
+      const qtyValue = formatQuantityNumber(pricing.buyingQuantity || item.quantity || 1);
+      const unitValue = pricing.buyingUnit || item.unit || "";
+      const priceText =
+        pricing.newPrice !== null && pricing.newPrice > 0
+          ? pricing.newPrice.toFixed(2)
+          : "-";
+
       html += `
         <tr>
           <td class="td-check">
@@ -175,7 +196,7 @@ export function renderAndPrintChecklist(categories, items) {
             <strong>${escapeHtml(item.name)}</strong>
           </td>
           <td class="td-qty" style="text-align: right;">
-            ${item.quantity} ${escapeHtml(item.unit || '')}
+            ${qtyValue} ${escapeHtml(unitValue)}
           </td>
           <td class="td-price" style="text-align: right;">
             ${priceText}
