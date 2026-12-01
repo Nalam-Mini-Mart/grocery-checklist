@@ -97,6 +97,7 @@
     <div style="display: flex; flex-direction: column;">
       <span class="discreet-total-label">Selected Total</span>
       <span class="discreet-total-amount" id="total-amount">₹0.00</span>
+      <span class="discreet-total-note" id="total-mismatch-note" style="display: none;"></span>
     </div>
     <button class="discreet-toggle-btn" id="toggle-privacy-btn" title="Toggle visibility of total price">
       <span id="privacy-icon">👁️</span>
@@ -117,46 +118,115 @@
         <div class="modal-body">
           <input type="hidden" id="item-id">
 
-          <div class="form-group">
-            <label class="form-label" for="item-name">Item Name *</label>
-            <input type="text" id="item-name" class="form-input" placeholder="e.g. Whole Wheat Bread" required>
-          </div>
-
-          <div class="form-group">
-            <label class="form-label" for="item-category">Category *</label>
-            <select id="item-category" class="form-select" required>
-              <!-- Populated dynamically -->
-            </select>
-          </div>
-
           <div class="form-row">
             <div class="form-group">
-              <label class="form-label" for="item-quantity">Quantity Amount *</label>
-              <input type="number" id="item-quantity" class="form-input" min="0.01" step="any" value="1" required>
+              <label class="form-label" for="item-name">Item Name *</label>
+              <input type="text" id="item-name" class="form-input" placeholder="e.g. Whole Wheat Bread" required>
             </div>
             <div class="form-group">
-              <label class="form-label" for="item-unit">Quantity Unit *</label>
-              <select id="item-unit" class="form-select" required>
-                <option value="Grams">Grams</option>
-                <option value="Kgs">Kgs</option>
-                <option value="Litres">Litres</option>
-                <option value="ml">ml</option>
-                <option value="Packets">Packets</option>
-                <option value="Bottles">Bottles</option>
-                <option value="Boxes">Boxes</option>
-                <option value="Nos" selected>Nos</option>
+              <label class="form-label" for="item-category">Category *</label>
+              <select id="item-category" class="form-select" required>
+                <!-- Populated dynamically -->
               </select>
             </div>
           </div>
 
-          <div class="form-row">
-            <div class="form-group">
-              <label class="form-label" for="item-old-price">Old Price</label>
-              <input type="number" id="item-old-price" class="form-input" min="0" step="0.01" placeholder="0.00">
+          <!-- Section A: Fixed Base Rate -->
+          <div class="modal-section">
+            <div class="modal-section-header">
+              <span class="modal-section-title">Fixed Base Rate (Reference Price)</span>
+              <span class="modal-rate-pill" id="modal-base-rate-summary">₹0.00 / 1 Nos</span>
             </div>
-            <div class="form-group">
-              <label class="form-label" for="item-new-price">New Price</label>
-              <input type="number" id="item-new-price" class="form-input" min="0" step="0.01" placeholder="0.00">
+
+            <div class="form-row">
+              <div class="form-group">
+                <label class="form-label" for="item-base-quantity">Base Qty *</label>
+                <input type="number" id="item-base-quantity" class="form-input" min="0.01" step="any" value="1" required>
+              </div>
+              <div class="form-group">
+                <label class="form-label" for="item-base-unit">Base Unit *</label>
+                <select id="item-base-unit" class="form-select" required>
+                  <option value="Grams">Grams</option>
+                  <option value="Kgs">Kgs</option>
+                  <option value="Litres">Litres</option>
+                  <option value="ml">ml</option>
+                  <option value="Packets">Packets</option>
+                  <option value="Bottles">Bottles</option>
+                  <option value="Boxes">Boxes</option>
+                  <option value="Nos" selected>Nos</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-row">
+              <div class="form-group">
+                <label class="form-label" for="item-base-new-price">New Base Price (₹) *</label>
+                <input type="number" id="item-base-new-price" class="form-input" min="0" step="0.01" placeholder="0.00" required>
+              </div>
+              <div class="form-group">
+                <label class="form-label" for="item-base-old-price">Old Base Price (₹)</label>
+                <input type="number" id="item-base-old-price" class="form-input" min="0" step="0.01" placeholder="0.00">
+              </div>
+            </div>
+
+            <label class="modal-checkbox-row" id="roll-old-price-wrapper" style="display: none;">
+              <input type="checkbox" id="item-roll-old-price">
+              <span id="roll-old-price-label">Move previous base rate to Old Base Price</span>
+            </label>
+          </div>
+
+          <!-- Section B: Shopping Trip Quantity & Auto-Calculation -->
+          <div class="modal-section">
+            <div class="modal-section-header">
+              <span class="modal-section-title">Shopping Trip Quantity</span>
+              <button type="button" class="btn-link-sm" id="btn-sync-trip-to-base" title="Reset buying quantity to match base unit">Match base qty</button>
+            </div>
+
+            <div class="form-row">
+              <div class="form-group">
+                <label class="form-label" for="item-quantity">Buying Qty *</label>
+                <input type="number" id="item-quantity" class="form-input" min="0.01" step="any" value="1" required>
+              </div>
+              <div class="form-group">
+                <label class="form-label" for="item-unit">Buying Unit *</label>
+                <select id="item-unit" class="form-select" required>
+                  <option value="Grams">Grams</option>
+                  <option value="Kgs">Kgs</option>
+                  <option value="Litres">Litres</option>
+                  <option value="ml">ml</option>
+                  <option value="Packets">Packets</option>
+                  <option value="Bottles">Bottles</option>
+                  <option value="Boxes">Boxes</option>
+                  <option value="Nos" selected>Nos</option>
+                </select>
+              </div>
+            </div>
+
+            <!-- Live Calculation Preview / Incompatible Warning -->
+            <div class="calc-preview-box" id="modal-calc-preview">
+              <div class="calc-preview-main">
+                <span class="calc-preview-label">Calculated Trip Price</span>
+                <span class="calc-preview-value" id="modal-calc-value">₹0.00</span>
+              </div>
+              <div class="calc-preview-sub" id="modal-calc-sub">1 Nos × ₹0.00 / 1 Nos</div>
+            </div>
+
+            <!-- Manual Trip Price Override (shown only when units are incompatible) -->
+            <div class="manual-override-box" id="manual-price-group" style="display: none;">
+              <label class="modal-checkbox-row">
+                <input type="checkbox" id="item-manual-override">
+                <span>Enter manual price for this incompatible unit</span>
+              </label>
+              <div class="form-row" id="manual-price-inputs" style="display: none; margin-top: 8px;">
+                <div class="form-group">
+                  <label class="form-label" for="item-manual-new-price">Manual Trip Price (₹)</label>
+                  <input type="number" id="item-manual-new-price" class="form-input" min="0" step="0.01" placeholder="0.00">
+                </div>
+                <div class="form-group">
+                  <label class="form-label" for="item-manual-old-price">Manual Old Price (₹)</label>
+                  <input type="number" id="item-manual-old-price" class="form-input" min="0" step="0.01" placeholder="0.00">
+                </div>
+              </div>
             </div>
           </div>
         </div>

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'grocery-pwa-v1.0.3';
+const CACHE_NAME = 'grocery-pwa-v1.0.4';
 
 const PRECACHE_ASSETS = [
   './',
@@ -7,6 +7,7 @@ const PRECACHE_ASSETS = [
   './css/styles.css',
   './css/print.css',
   './js/firebase-config.js',
+  './js/pricing.js',
   './js/db.js',
   './js/print-engine.js',
   './js/app.js',
