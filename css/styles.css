@@ -499,7 +499,143 @@ body {
 .item-name-cell {
   font-weight: 600;
   color: var(--text-main);
-  min-width: 180px;
+  min-width: 195px;
+}
+
+.item-name-main {
+  font-weight: 600;
+  color: var(--text-main);
+  line-height: 1.3;
+}
+
+.item-base-rate {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 3px;
+  font-size: 0.76rem;
+  font-weight: 500;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.item-base-rate.is-legacy {
+  color: #cbd5e1;
+}
+
+.legacy-rate-tag {
+  font-size: 0.68rem;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--amber-light);
+  color: var(--amber);
+  border: 1px solid rgba(251, 191, 36, 0.25);
+}
+
+/* Inline Quantity & Unit Controls */
+.qty-inline-cell {
+  white-space: nowrap;
+}
+
+.inline-qty-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: #131c2d;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  padding: 3px 5px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.inline-qty-group:focus-within {
+  border-color: var(--border-focus);
+  box-shadow: 0 0 0 2px rgba(20, 184, 166, 0.2);
+}
+
+.inline-qty-input {
+  width: 62px;
+  padding: 4px 6px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-main);
+  font-size: 0.875rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  outline: none;
+}
+
+.inline-qty-input::-webkit-inner-spin-button,
+.inline-qty-input::-webkit-outer-spin-button {
+  opacity: 0.6;
+}
+
+.inline-unit-select {
+  padding: 4px 6px;
+  border: none;
+  border-left: 1px solid var(--border-color);
+  background: #131c2d;
+  color: #cbd5e1;
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+  outline: none;
+}
+
+.inline-unit-select option {
+  background: #131c2d;
+  color: var(--text-main);
+}
+
+.row-unit-mismatch {
+  background-color: rgba(245, 158, 11, 0.08) !important;
+}
+
+.unit-mismatch-box {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.unit-mismatch-badge {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--amber);
+  background: var(--amber-light);
+  border: 1px solid rgba(251, 191, 36, 0.3);
+  padding: 2px 7px;
+  border-radius: 4px;
+  white-space: nowrap;
+}
+
+.manual-price-badge {
+  font-size: 0.68rem;
+  font-weight: 600;
+  color: #38bdf8;
+  background: rgba(56, 189, 248, 0.14);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+
+.btn-link-sm {
+  background: none;
+  border: none;
+  padding: 0;
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: #2dd4bf;
+  cursor: pointer;
+  text-decoration: underline;
+}
+
+.btn-link-sm:hover {
+  color: #5eead4;
 }
 
 .quantity-badge {
@@ -601,6 +737,13 @@ body {
   filter: blur(5px);
 }
 
+.discreet-total-note {
+  font-size: 0.7rem;
+  color: var(--amber);
+  margin-top: 2px;
+  white-space: nowrap;
+}
+
 .discreet-toggle-btn {
   background: transparent;
   border: none;
@@ -700,12 +843,22 @@ body {
   background: var(--bg-card);
   border: 1px solid var(--border-color);
   width: 100%;
-  max-width: 480px;
+  max-width: 520px;
+  max-height: 92vh;
+  display: flex;
+  flex-direction: column;
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-lg);
   overflow: hidden;
   transform: scale(0.95);
   transition: transform 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.modal-card form {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
 }
 
 .modal-overlay.open .modal-card {
@@ -719,6 +872,7 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-shrink: 0;
 }
 
 .modal-title {
@@ -742,6 +896,8 @@ body {
 
 .modal-body {
   padding: 20px;
+  overflow-y: auto;
+  flex: 1;
 }
 
 .modal-footer {
@@ -752,6 +908,111 @@ body {
   align-items: center;
   justify-content: flex-end;
   gap: 10px;
+  flex-shrink: 0;
+}
+
+/* Modal Sections & Live Price Preview */
+.modal-section {
+  margin-top: 16px;
+  padding: 14px;
+  border-radius: var(--radius-md);
+  background: #131c2d;
+  border: 1px solid var(--border-color);
+}
+
+.modal-section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.modal-section-title {
+  font-size: 0.78rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+}
+
+.modal-rate-pill {
+  font-size: 0.75rem;
+  font-weight: 700;
+  color: #2dd4bf;
+  background: var(--primary-light);
+  border: 1px solid var(--primary-border);
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-variant-numeric: tabular-nums;
+}
+
+.modal-checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  font-size: 0.82rem;
+  color: #cbd5e1;
+  cursor: pointer;
+  user-select: none;
+}
+
+.modal-checkbox-row input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--primary);
+  cursor: pointer;
+}
+
+.calc-preview-box {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: rgba(13, 148, 136, 0.14);
+  border: 1px solid var(--primary-border);
+}
+
+.calc-preview-box.is-mismatch {
+  background: var(--amber-light);
+  border-color: rgba(251, 191, 36, 0.35);
+}
+
+.calc-preview-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.calc-preview-label {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.calc-preview-value {
+  font-size: 1rem;
+  font-weight: 700;
+  color: #34d399;
+  font-variant-numeric: tabular-nums;
+}
+
+.calc-preview-box.is-mismatch .calc-preview-value {
+  color: var(--amber);
+}
+
+.calc-preview-sub {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  margin-top: 3px;
+  line-height: 1.4;
+}
+
+.manual-override-box {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border-color);
 }
 
 /* Form Styles inside Modals */
@@ -855,5 +1116,20 @@ body {
   .discreet-total {
     bottom: 12px;
     right: 12px;
+  }
+}
+
+@media (max-width: 480px) {
+  .modal-body > .form-row {
+    grid-template-columns: 1fr;
+  }
+
+  .inline-qty-input {
+    width: 56px;
+    font-size: 0.85rem;
+  }
+
+  .inline-unit-select {
+    font-size: 0.8rem;
   }
 }
